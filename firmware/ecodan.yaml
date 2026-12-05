@@ -1,0 +1,515 @@
+# =====================================================================
+#  Ecodan UDP-brug — FASE 2b: CN105 + SEND/REQUEST/REPLY naar Node-RED
+#  Hardware: Olimex ESP32-POE-ISO-WROVER + Olimex UEXT-3TO5V + CN105-kabel
+#  Warmtepomp: Ecodan ERSE-YM9ED (FTC6), 1 zone, geen koeling
+#  Versie 2b (25/11): sturing voor het EMS
+#    - nieuw SEND: serverControl, blockDHW, blockHeat (met vervaltijd),
+#      heatingMode, dhwMode, holiday
+#    - dhwSetpoint 40-60 (grenzen van de FTC)
+#    - elke blokkering vervalt vanzelf (standaard 30 min, max 240)
+#    - waakhond: 20 min niets van Node-RED -> server control UIT
+#      (wist alle blokkeringen; de FTC volgt weer zijn eigen timers)
+#      en, als Node-RED de verwarming op aanvoertemperatuur zette,
+#      terug naar kamerregeling (heatingMode room)
+#    - extra waarden: SWW-verbod van de FTC, energie per categorie,
+#      pompverbruik, 3-wegklep, 2e boilersensor, compressorstarts, bedrijfsuren
+#
+#  CN105-communicatie: github.com/gekkekoe/esphome-ecodan-hp (component "ecodan")
+#  UDP-protocol: zelfde stijl als de Arduino's
+#    Node-RED -> ESP  (poort 1235):  SEND=naam:waarde | REQUEST=naam | REQUEST=all
+#    ESP -> Node-RED  (poort 1246):  REPLY=naam:waarde | HEARTBEAT
+# =====================================================================
+
+substitutions:
+  name: ecodan                   # NIET wijzigen (zelfde toestel als fase 1)
+  friendlyName: Ecodan UDP-brug
+  esp_ip: <ECODAN_ESP_IP>          # vast IP van de ESP
+  gateway: <GATEWAY_IP>
+  subnet: 255.255.255.0
+  dns: <GATEWAY_IP>
+  nodered_ip: <NODE_RED_IP>      # IP van de Node-RED-machine
+  listen_port: "1235"
+  nodered_port: "1246"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendlyName}
+  on_boot:
+    priority: -100
+    then:
+      - delay: 2s
+      - script.execute:
+          id: udp_send
+          msg: "REPLY=boot:fase2b"
+
+esp32:
+  board: esp32-poe-iso
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  logs:
+    ecodan.component: WARN
+
+# ---------------------------------------------------------------------
+# Ethernet — Olimex ESP32-POE-ISO-WROVER (klok GPIO0, PHY-voeding GPIO12)
+# ---------------------------------------------------------------------
+ethernet:
+  type: LAN8720
+  mdc_pin: GPIO23
+  mdio_pin: GPIO18
+  clk:
+    pin: GPIO0
+    mode: CLK_OUT
+  phy_addr: 0
+  power_pin: GPIO12
+  manual_ip:
+    static_ip: ${esp_ip}
+    gateway: ${gateway}
+    subnet: ${subnet}
+    dns1: ${dns}
+  use_address: ${esp_ip}         # OTA-updates rechtstreeks via IP
+
+# Geen Home Assistant-API (bewust)
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+web_server:
+  port: 80
+  version: 3
+  auth:
+    type: digest
+    username: admin
+    password: !secret web_password
+
+# ---------------------------------------------------------------------
+# CN105 — via UEXT van de Olimex (TX = GPIO4, RX = GPIO36)
+# ---------------------------------------------------------------------
+uart:
+  id: uart_ecodan
+  tx_pin: GPIO4
+  rx_pin: GPIO36
+  baud_rate: 2400
+  parity: EVEN
+  stop_bits: 1
+
+external_components:
+  # Lokale kopie van github.com/gekkekoe/esphome-ecodan-hp (map ecodan-src),
+  # met 1 correctie: "#include <map>" bovenaan components/ecodan/ecodan.h
+  - source:
+      type: local
+      path: ecodan-src/components
+    components: [ ecodan, optimizer ]
+
+packages:
+  base: !include ecodan-src/confs/base.yaml                # verplicht
+  energy: !include ecodan-src/confs/energy.yaml            # verplicht
+  req: !include ecodan-src/confs/request-codes.yaml        # servicemenu-codes (FTC6)
+  zone1: !include ecodan-src/confs/zone1.yaml              # 1 zone
+  svc_z1: !include ecodan-src/confs/server-control-z1.yaml # server control
+  labels: !include ecodan-src/confs/ecodan-labels-nl.yaml  # Nederlandse namen
+
+ecodan:
+  id: ecodan_instance
+  uart_id: uart_ecodan
+
+# ---------------------------------------------------------------------
+# UDP
+# ---------------------------------------------------------------------
+udp:
+  id: nodered_udp
+  addresses:
+    - ${nodered_ip}
+  port:
+    listen_port: ${listen_port}
+    broadcast_port: ${nodered_port}
+  on_receive:
+    then:
+      - lambda: |-
+          // Message as text, strip whitespace, queue it.
+          // Processing happens in the 1 s interval lambda below.
+          std::string msg(data.begin(), data.end());
+          while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r' || msg.back() == ' '))
+            msg.pop_back();
+          while (!msg.empty() && msg.front() == ' ')
+            msg.erase(0, 1);
+          if (msg.empty()) return;
+          ESP_LOGI("udp", "Ontvangen: %s", msg.c_str());
+          auto &q = id(rx_queue);
+          if (q.size() < 30) q.push_back(msg);
+
+script:
+  - id: udp_send
+    mode: queued
+    max_runs: 50
+    parameters:
+      msg: string
+    then:
+      - udp.write:
+          id: nodered_udp
+          data: !lambda 'return std::vector<uint8_t>(msg.begin(), msg.end());'
+
+globals:
+  - id: rx_queue
+    type: std::vector<std::string>
+    restore_value: no
+  - id: tx_last
+    type: std::vector<std::string>
+    restore_value: no
+  - id: tx_last_ms
+    type: std::vector<uint32_t>
+    restore_value: no
+  - id: tx_pending
+    type: std::vector<std::string>
+    restore_value: no
+
+interval:
+  - interval: 60s
+    then:
+      - script.execute:
+          id: udp_send
+          msg: "HEARTBEAT"
+
+  # -------------------------------------------------------------------
+  # Main loop (every second):
+  #   1. collect current values (straight from the FTC)
+  #   2. execute received SEND/REQUEST messages
+  #   3. block expiry (TTL) and watchdog
+  #   4. send REPLY on change, or once a SEND is confirmed
+  # -------------------------------------------------------------------
+  - interval: 1s
+    then:
+      - lambda: |-
+          using namespace esphome::ecodan;
+          const uint32_t now = millis();
+
+          // ---------- helpers ----------
+          auto fmt = [](float v) -> std::string {
+            if (std::isnan(v)) return "";
+            float r = roundf(v * 10.0f) / 10.0f;
+            char b[16];
+            if (fabsf(r - roundf(r)) < 0.05f) snprintf(b, sizeof(b), "%d", (int) roundf(r));
+            else snprintf(b, sizeof(b), "%.1f", r);
+            return std::string(b);
+          };
+          auto fmt2 = [](float v) -> std::string {          // energy: 2 decimals
+            if (std::isnan(v)) return "";
+            char b[16];
+            snprintf(b, sizeof(b), "%.2f", v);
+            return std::string(b);
+          };
+          auto bs = [](binary_sensor::BinarySensor *s, const char *t, const char *f) -> std::string {
+            if (s == nullptr || !s->has_state()) return "";
+            return s->state ? t : f;
+          };
+          auto send = [](const std::string &k, const std::string &v) {
+            id(udp_send).execute(std::string("REPLY=") + k + ":" + v);
+          };
+          // millis()-safe "a is at or after b"
+          auto reached = [](uint32_t a, uint32_t b) -> bool { return (int32_t) (a - b) >= 0; };
+
+          // ---- state kept between loops (reset on ESP reboot) ----
+          static bool init = false;
+          static uint32_t last_nr_ms = 0;     // last message from Node-RED
+          static bool wd_fired = false;
+          static uint32_t ttl_dhw = 0;        // 0 = no expiry pending
+          static uint32_t ttl_heat = 0;
+          static bool nr_flow = false;        // Node-RED switched heating to flow mode
+          const uint32_t WATCHDOG_MS = 20UL * 60UL * 1000UL;
+          const uint32_t TTL_DEFAULT_MS = 30UL * 60UL * 1000UL;
+          if (!init) { init = true; last_nr_ms = now; }
+
+          // Is there data from the heat pump? (NaN without CN105)
+          const bool ok = !std::isnan(id(outside_temp).state) || !std::isnan(id(hp_feed_temp).state);
+          auto &st = id(ecodan_instance).get_status();
+
+          // ---------- 1. current values (fixed order!) ----------
+          struct Item { const char *key; std::string val; uint32_t min_ms; };
+          std::vector<Item> it;
+          it.reserve(44);
+
+          it.push_back({"link", ok ? "ok" : "down", 0});
+
+          // Settable values (as confirmed by the FTC)
+          it.push_back({"power", ok ? bs(id(status_power), "on", "off") : "", 0});
+          std::string hm;
+          if (ok) {
+            auto ai = id(heatpump_select_operating_mode).active_index();
+            if (ai.has_value()) {
+              switch (ai.value()) {
+                case 0: hm = "room"; break;
+                case 1: hm = "flow"; break;
+                case 2: hm = "curve"; break;
+                default: hm = "other" + std::to_string(ai.value()); break;
+              }
+            }
+          }
+          it.push_back({"heatingMode", hm, 0});
+          it.push_back({"z1Room", ok ? fmt(st.Zone1SetTemperature) : "", 0});
+          it.push_back({"z1Flow", ok ? fmt(st.Zone1FlowTemperatureSetPoint) : "", 0});
+          it.push_back({"dhwSetpoint", ok ? fmt(st.DhwFlowTemperatureSetPoint) : "", 0});
+          it.push_back({"dhwForce", ok ? bs(id(status_dhw_forced), "on", "off") : "", 0});
+          it.push_back({"dhwMode", ok ? bs(id(status_dhw_eco), "eco", "normal") : "", 0});
+          it.push_back({"holiday", ok ? bs(id(status_holiday), "on", "off") : "", 0});
+          it.push_back({"blockDHW", ok ? bs(id(status_server_control_prohibit_dhw), "on", "off") : "", 0});
+          it.push_back({"blockHeat", ok ? bs(id(status_server_control_prohibit_heating_z1), "on", "off") : "", 0});
+          it.push_back({"serverControl", ok ? bs(id(status_server_control), "on", "off") : "", 0});
+          // What the FTC actually applies (own timer OR server control)
+          it.push_back({"ftcBlockDHW", ok ? bs(id(status_prohibit_dhw), "on", "off") : "", 0});
+          it.push_back({"ftcBlockHeat", ok ? bs(id(status_prohibit_heating_z1), "on", "off") : "", 0});
+
+          // Status
+          std::string op;
+          if (ok) {
+            switch (st.Operation) {
+              case Status::OperationMode::OFF: op = "idle"; break;
+              case Status::OperationMode::DHW_ON: op = "dhw"; break;
+              case Status::OperationMode::HEAT_ON: op = "heating"; break;
+              case Status::OperationMode::COOL_ON: op = "cooling"; break;
+              case Status::OperationMode::FROST_PROTECT: op = "frost"; break;
+              case Status::OperationMode::LEGIONELLA_PREVENTION: op = "legionella"; break;
+              default: op = "unknown"; break;
+            }
+          }
+          it.push_back({"status", op, 0});
+          it.push_back({"compressor", ok ? bs(id(status_compressor), "on", "off") : "", 0});
+          it.push_back({"defrost", ok ? bs(id(status_defrost), "on", "off") : "", 0});
+          it.push_back({"booster", ok ? bs(id(status_booster), "on", "off") : "", 0});
+          it.push_back({"immersion", ok ? bs(id(status_immersion), "on", "off") : "", 0});
+          it.push_back({"threeWay", ok ? bs(id(status_three_way_valve), "on", "off") : "", 0});
+          std::string err;
+          if (ok && id(fault_code_text).has_state()) err = id(fault_code_text).state;
+          it.push_back({"error", err, 0});
+
+          // Measurements (max once per 10 s; energy/counters once per minute)
+          it.push_back({"outsideTemp", ok ? fmt(id(outside_temp).state) : "", 10000});
+          it.push_back({"flowTemp", ok ? fmt(id(hp_feed_temp).state) : "", 10000});
+          it.push_back({"returnTemp", ok ? fmt(id(hp_return_temp).state) : "", 10000});
+          it.push_back({"dhwTemp", ok ? fmt(id(dhw_temp).state) : "", 10000});
+          it.push_back({"dhwTemp2", ok ? fmt(id(dhw_secondary_temp).state) : "", 10000});
+          it.push_back({"z1RoomTemp", ok ? fmt(id(z1_room_temp).state) : "", 10000});
+          it.push_back({"compressorHz", ok ? fmt(id(compressor_frequency).state) : "", 10000});
+          it.push_back({"flowRate", ok ? fmt(id(flow_rate).state) : "", 10000});
+          it.push_back({"powerOut", ok ? fmt(id(computed_output_power).state) : "", 10000});
+          it.push_back({"pumpW", ok ? fmt(id(pump_feedback).state) : "", 10000});
+          it.push_back({"energyInToday", ok ? fmt(id(delta_energy_consumed_increasing).state) : "", 60000});
+          it.push_back({"energyOutToday", ok ? fmt(id(daily_computed_output_power).state) : "", 60000});
+          it.push_back({"heatIn", ok ? fmt2(id(heating_consumed).state) : "", 60000});
+          it.push_back({"heatOut", ok ? fmt2(id(heating_delivered).state) : "", 60000});
+          it.push_back({"dhwIn", ok ? fmt2(id(dhw_consumed).state) : "", 60000});
+          it.push_back({"dhwOut", ok ? fmt2(id(dhw_delivered).state) : "", 60000});
+          it.push_back({"compStarts", ok ? fmt(id(compressor_starts).state) : "", 60000});
+          it.push_back({"runHours", ok ? fmt(id(runtime).state) : "", 60000});
+
+          auto find = [&](const std::string &k) -> int {
+            for (size_t i = 0; i < it.size(); i++)
+              if (k == it[i].key) return (int) i;
+            return -1;
+          };
+          auto cur = [&](const char *k) -> std::string {
+            int i = find(k);
+            return i < 0 ? std::string() : it[i].val;
+          };
+
+          auto &last = id(tx_last);
+          auto &lms = id(tx_last_ms);
+          auto &pend = id(tx_pending);
+          if (last.size() != it.size()) {
+            last.assign(it.size(), "");
+            lms.assign(it.size(), 0);
+            pend.assign(it.size(), "");
+          }
+
+          // Resend everything every 5 minutes
+          static uint32_t last_full = 0;
+          if (now - last_full > 300000) {
+            for (auto &s : last) s.clear();
+            last_full = now;
+          }
+
+          // ---------- 2. execute received messages ----------
+          auto &q = id(rx_queue);
+          for (auto &msg : q) {
+            // any message from Node-RED counts as "alive" for the watchdog
+            last_nr_ms = now;
+            if (wd_fired) { wd_fired = false; send("watchdog", "reset"); }
+
+            if (msg == "REQUEST=ping") { send("ping", "pong"); continue; }
+            if (msg == "REQUEST=uptime") { send("uptime", std::to_string(now / 1000)); continue; }
+            if (msg == "REQUEST=all") { for (auto &s : last) s.clear(); continue; }
+            if (msg == "REQUEST=ttl") {
+              send("ttlDHW", ttl_dhw ? std::to_string((int32_t) (ttl_dhw - now) / 60000) : "none");
+              send("ttlHeat", ttl_heat ? std::to_string((int32_t) (ttl_heat - now) / 60000) : "none");
+              continue;
+            }
+
+            if (msg.rfind("REQUEST=", 0) == 0) {
+              std::string k = msg.substr(8);
+              int i = find(k);
+              if (i < 0) { send("error", "unknown " + k); continue; }
+              if (it[i].val.empty()) send(k, "na");
+              else last[i].clear();             // resent below
+              continue;
+            }
+
+            if (msg.rfind("SEND=", 0) == 0) {
+              std::string body = msg.substr(5);
+              size_t p = body.find(':');
+              if (p == std::string::npos) { send("error", "format " + body); continue; }
+              std::string k = body.substr(0, p);
+              std::string v = body.substr(p + 1);
+              // optional ",minutes" (only for blockDHW / blockHeat)
+              int mins = -1;
+              size_t c = v.find(',');
+              if (c != std::string::npos) {
+                mins = atoi(v.substr(c + 1).c_str());
+                v = v.substr(0, c);
+              }
+              int i = find(k);
+              if (!ok) { send("error", "nolink " + k); continue; }
+
+              const bool on = (v == "on" || v == "1");
+              const bool off = (v == "off" || v == "0");
+              char *end = nullptr;
+              float x = strtof(v.c_str(), &end);
+              const bool num = (end != v.c_str() && *end == '\0');
+              const bool sc = (cur("serverControl") == "on");
+              std::string norm;
+              bool already = false;             // FTC already in this state: no write
+
+              if (k == "dhwSetpoint" && num && x >= 40.0f && x <= 60.0f) {
+                id(ecodan_instance).set_dhw_target_temperature(x);
+                norm = fmt(x);
+              } else if (k == "dhwForce" && (on || off)) {
+                id(ecodan_instance).set_dhw_force(on);
+                norm = on ? "on" : "off";
+              } else if (k == "z1Room" && num && x >= 10.0f && x <= 30.0f) {
+                id(ecodan_instance).set_room_temperature(x, Zone::ZONE_1);
+                norm = fmt(x);
+              } else if (k == "z1Flow" && num && x >= 20.0f && x <= 60.0f) {
+                id(ecodan_instance).set_flow_target_temperature(x, Zone::ZONE_1);
+                norm = fmt(x);
+              } else if (k == "serverControl" && (on || off)) {
+                norm = on ? "on" : "off";
+                already = (cur("serverControl") == norm);
+                if (!already) {
+                  if (on) {
+                    // keep the prohibit flags the FTC applies right now
+                    auto flag = st.get_svc_flags();
+                    flag |= CONTROLLER_FLAG::SERVER_CONTROL;
+                    id(ecodan_instance).set_controller_mode(flag, true);
+                  } else {
+                    // leaving server control clears all prohibit flags
+                    id(ecodan_instance).set_controller_mode(CONTROLLER_FLAG::SERVER_CONTROL, false);
+                  }
+                }
+                if (off) { ttl_dhw = 0; ttl_heat = 0; }
+              } else if ((k == "blockDHW" || k == "blockHeat") && (on || off)) {
+                if (!sc) { send("error", "noserver " + k); continue; }
+                const bool isDhw = (k == "blockDHW");
+                norm = on ? "on" : "off";
+                already = (cur(k.c_str()) == norm);
+                uint32_t &ttl = isDhw ? ttl_dhw : ttl_heat;
+                if (on) {
+                  uint32_t ms = TTL_DEFAULT_MS;
+                  if (mins > 0) ms = (uint32_t) std::min(std::max(mins, 5), 240) * 60000UL;
+                  ttl = now + ms;
+                  if (ttl == 0) ttl = 1;
+                } else {
+                  ttl = 0;
+                }
+                if (!already)
+                  id(ecodan_instance).set_controller_mode(
+                      isDhw ? CONTROLLER_FLAG::PROHIBIT_DHW : CONTROLLER_FLAG::PROHIBIT_Z1_HEATING, on);
+              } else if (k == "heatingMode" && (v == "room" || v == "flow" || v == "curve")) {
+                norm = v;
+                already = (cur("heatingMode") == norm);
+                nr_flow = (v == "flow");
+                if (!already)
+                  id(ecodan_instance).set_hp_mode(v == "room" ? 0 : (v == "flow" ? 1 : 2), Zone::ZONE_1);
+              } else if (k == "dhwMode" && (v == "eco" || v == "normal")) {
+                norm = v;
+                already = (cur("dhwMode") == norm);
+                if (!already)
+                  id(ecodan_instance).set_dhw_mode(v == "eco" ? Status::DhwMode::ECO : Status::DhwMode::NORMAL);
+              } else if (k == "holiday" && (on || off)) {
+                norm = on ? "on" : "off";
+                already = (cur("holiday") == norm);
+                if (!already) id(ecodan_instance).set_holiday(on);
+              }
+
+              if (norm.empty() || i < 0) { send("error", "invalid " + body); continue; }
+              if (already) {
+                // nothing to write: confirm right away (TTL may have been extended)
+                send(k, norm);
+                last[i] = norm;
+                lms[i] = now;
+                pend[i].clear();
+                continue;
+              }
+              ESP_LOGI("udp", "Uitgevoerd: %s=%s (wacht op bevestiging FTC)", k.c_str(), norm.c_str());
+              pend[i] = norm;                    // REPLY once the FTC reports this value
+              continue;
+            }
+
+            send("error", "unknown " + msg);
+          }
+          q.clear();
+
+          // ---------- 3. block expiry and watchdog ----------
+          if (ok) {
+            const bool sc = (cur("serverControl") == "on");
+            // A block without a known expiry (e.g. after an ESP reboot or set via the
+            // web page) gets the default expiry: no block can stay on forever.
+            if (sc && cur("blockDHW") == "on" && ttl_dhw == 0) { ttl_dhw = now + TTL_DEFAULT_MS; if (!ttl_dhw) ttl_dhw = 1; }
+            if (sc && cur("blockHeat") == "on" && ttl_heat == 0) { ttl_heat = now + TTL_DEFAULT_MS; if (!ttl_heat) ttl_heat = 1; }
+            if (!sc) { ttl_dhw = 0; ttl_heat = 0; }
+
+            if (ttl_dhw && reached(now, ttl_dhw)) {
+              ttl_dhw = 0;
+              if (sc && cur("blockDHW") == "on") {
+                id(ecodan_instance).set_controller_mode(CONTROLLER_FLAG::PROHIBIT_DHW, false);
+                send("expired", "blockDHW");
+              }
+            }
+            if (ttl_heat && reached(now, ttl_heat)) {
+              ttl_heat = 0;
+              if (sc && cur("blockHeat") == "on") {
+                id(ecodan_instance).set_controller_mode(CONTROLLER_FLAG::PROHIBIT_Z1_HEATING, false);
+                send("expired", "blockHeat");
+              }
+            }
+
+            // Watchdog: Node-RED silent for 20 min -> leave server control.
+            // That clears every block; the FTC falls back to its own timers.
+            if (!wd_fired && (sc || (nr_flow && cur("heatingMode") == "flow")) && (now - last_nr_ms) > WATCHDOG_MS) {
+              wd_fired = true;
+              ttl_dhw = 0; ttl_heat = 0;
+              if (sc) id(ecodan_instance).set_controller_mode(CONTROLLER_FLAG::SERVER_CONTROL, false);
+              // heating was steered by Node-RED: give control back to the FTC room regulation
+              if (nr_flow && cur("heatingMode") == "flow") {
+                id(ecodan_instance).set_hp_mode(0, Zone::ZONE_1);
+                nr_flow = false;
+                send("watchdog", "room");
+              }
+              send("watchdog", "fired");
+              ESP_LOGW("udp", "Waakhond: 20 min niets van Node-RED -> server control UIT");
+            }
+          }
+
+          // ---------- 4. send REPLY ----------
+          for (size_t i = 0; i < it.size(); i++) {
+            const std::string &v = it[i].val;
+            if (v.empty()) continue;
+            const bool confirmed = !pend[i].empty() && pend[i] == v;
+            const bool changed = (v != last[i]);
+            if (!confirmed && !changed) continue;
+            if (!confirmed && !last[i].empty() && it[i].min_ms > 0 && (now - lms[i]) < it[i].min_ms) continue;
+            send(it[i].key, v);
+            last[i] = v;
+            lms[i] = now;
+            if (confirmed) pend[i].clear();
+          }
