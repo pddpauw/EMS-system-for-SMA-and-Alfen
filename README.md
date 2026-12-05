@@ -1,472 +1,66 @@
-# EMS-system-for-SMA-and-Alfen
-full EMS system to control Inverter, EV charger and Home Battery and using electricity pricing
-
-# DIY Energy Management System (EMS) for SMA + Battery + EV Charging using Node-RED
-
-## Hardware Setup
-
-The system is built around the following components:
-
-### Solar Installation
-
-* SMA Sunny Tripower inverter
-* SMA Sunny Home Manager 2.0
-
-### Battery Storage
-
-* SMA Sunny Boy Storage SBS 5.0
-* High-voltage battery connected to the SBS
-
-### EV Charging
-
-* Alfen EV charger
-* Modbus TCP enabled
-
-### Control Platform
-
-* Node-RED
-* Modbus TCP communication with all devices
-* Custom dashboards for monitoring and control
-
----
-
-# Project Objective
-
-The goal was to build a fully automated Energy Management System (EMS) that optimizes:
-
-1. Self-consumption of solar energy
-2. Battery charging and discharging
-3. EV charging
-4. Dynamic electricity pricing
-5. Negative injection price situations
-
-while maintaining full transparency through a custom dashboard and diagnostics system.
-
-The EMS continuously balances:
-
-* Solar production
-* Household consumption
-* Battery charging/discharging
-* Grid import/export
-* EV charging demand
-* Electricity purchase prices
-* Electricity injection prices
-
----
-
-# High-Level Decision Framework
-
-The EMS continuously answers four questions:
-
-### 1. Should solar production be limited?
-
-Depends on:
-
-* Current injection price
-* Household consumption
-* Battery state of charge
-* EV charging demand
-
-### 2. Should the battery charge or discharge?
-
-Depends on:
-
-* State of charge
-* Electricity price
-* Available solar production
-* Current export/import
-
-### 3. Should the EV charge?
-
-Depends on:
-
-* Vehicle connected status
-* User charging permission
-* Solar availability
-* Active charging schedules
-* Selected charging mode
-
-### 4. How much power should be exchanged with the grid?
-
-The preferred order is:
-
-1. Use solar locally
-2. Charge the battery
-3. Charge the EV
-4. Export to the grid
-
-Only when economically beneficial.
-
----
-
-# Data Sources
-
-## Dynamic Electricity Prices
-
-Prices are downloaded from Energy-Charts.
-
-Three datasets are stored:
-
-* Yesterday
-* Today
-* Tomorrow
-
-Both consumption and injection prices are processed and stored as quarter-hour arrays.
-
-These prices drive:
-
-* Battery strategy
-* Solar limiting strategy
-* EV charging decisions
-* Winter mode operation
-
----
-
-# Solar Control Logic
-
-## Solar Auto Mode
-
-The inverter output is automatically controlled by the EMS.
-
-### Positive Injection Prices
-
-When export still has value:
-
-* Solar production is allowed to run freely
-* The inverter limit is set to 100%
-
-### Negative Injection Prices
-
-When exporting electricity costs money:
-
-The EMS attempts to:
-
-* Minimize exports
-* Continue supplying household loads
-* Continue charging the battery if beneficial
-
-A minimum solar floor is maintained:
-
-```text
-Household consumption + safety margin
-```
-
-to avoid importing electricity unnecessarily.
-
----
-
-# Battery Control Logic
-
-## Battery Auto Mode
-
-The battery is controlled through Modbus registers.
-
-### Charging
-
-Battery charging is prioritized when:
-
-* Excess solar is available
-* Electricity prices are negative
-* State of charge is below target
-
-### Discharging
-
-Battery discharge is allowed when:
-
-* Electricity prices are high
-* Household consumption exists
-* It is economically beneficial
-
-### Control Registers
-
-The EMS writes:
-
-* Register 40151 → External battery control enable
-* Register 40149 → Charge/discharge power setpoint
-
-Writes are rate-limited to avoid unnecessary Modbus traffic.
-
----
-
-# EV Charging Logic
-
-## Master Enable Switch
-
-The charging system includes a master switch:
-
-### Enable Charging = OFF
-
-The EV never charges.
-
-This overrides:
-
-* Manual charging
-* Solar charging
-* Timed charging
-
-### Enable Charging = ON
-
-Charging is allowed according to the selected strategy.
-
----
-
-## Solar EV Charging
-
-When:
-
-* Vehicle connected
-* Enable Charging enabled
-* Solar EV mode enabled
-
-the EMS calculates available solar capacity and dynamically adjusts the EV charging current.
-
-The goal is to absorb solar surplus while minimizing grid import.
-
----
-
-## EV Minimum Charging Threshold
-
-A practical minimum charging power of approximately:
-
-```text
-4 kW
-```
-
-is used.
-
-Although the Alfen charger can technically accept lower currents, many vehicles terminate charging sessions below approximately 6A per phase.
-
----
-
-# Solar Availability Challenge
-
-One important discovery during development:
-
-The SMA inverter only reports actual production.
-
-It does **not** report:
-
-```text
-Potential production if output limits were removed
-```
-
-This means that when the inverter is already limited, the EMS cannot directly determine how much unused solar is available.
-
----
-
-# Solar Probe Strategy
-
-To solve this limitation, a solar probing mechanism was introduced.
-
-When:
-
-* Battery is nearly full
-* EV is connected
-* Solar charging is active
-
-the EMS periodically:
-
-1. Temporarily removes solar limitations
-2. Measures the resulting export increase
-3. Estimates available solar capacity
-4. Adjusts EV charging accordingly
-
-This allows the EMS to estimate unused solar potential without additional hardware.
-
----
-
-# Operating Modes
-
-## Summer Mode
-
-Primary objective:
-
-* Maximize self-consumption
-* Minimize exports during negative injection pricing
-* Charge EV from solar whenever possible
-
----
-
-## Winter Mode
-
-Primary objective:
-
-* Exploit cheap grid energy
-* Charge battery during low-price periods
-* Support scheduled EV charging
-
-User-configurable thresholds determine charging behavior.
-
----
-
-## SMA Mode
-
-Manual mode.
-
-The EMS does not actively manage energy flows.
-
-All control remains with the SMA ecosystem.
-
----
-
-# Dashboard Features
-
-A custom Node-RED dashboard was developed including:
-
-## EMS Control
-
-* Summer mode
-* Winter mode
-* SMA mode
-
-## Battery Control
-
-* Auto mode
-* Hold mode
-* Charge mode
-
-## Solar Control
-
-* Auto mode
-* Manual output limiting
-
-## EV Charging
-
-* Enable charging
-* Manual charging
-* Solar charging
-* Scheduled charging
-
----
-
-# EV Charging Timer System
-
-A complete scheduling system was implemented.
-
-Users can define:
-
-* Charging days
-* Start times
-* Charging duration
-* Charging power
-
-This system is similar to the scheduling functionality used elsewhere in the Node-RED environment.
-
----
-
-# Diagnostics & Monitoring
-
-A dedicated diagnostics dashboard was added.
-
-The system continuously monitors:
-
-| Device      | Read Status | Write Status |
-| ----------- | ----------- | ------------ |
-| SMA PV      | OK          | OK           |
-| SMA Battery | OK          | OK           |
-| Alfen EV    | OK          | OK           |
-
-Green indicators show healthy communication.
-
-Red indicators highlight communication failures or missing updates.
-
----
-
-# Verification Registers
-
-To validate that commands are actually accepted, verification reads were introduced.
-
-### SMA PV
-
-Reads the active power limit register and compares it with the requested value.
-
-### SMA Battery
-
-Reads the active battery setpoint and compares it with the requested value.
-
-### Alfen EV
-
-Reads the actual applied charging current and compares it with the requested charging current.
-
-This provides significantly more confidence than merely checking whether a Modbus write was sent.
-
----
-
-# Modbus Strategy
-
-## SMA Battery
-
-Cyclic writes to the battery control registers are supported and considered safe.
-
----
-
-## SMA PV
-
-Frequent updates to the active power limit register are standard EMS practice.
-
----
-
-## Alfen EV Charger
-
-Periodic refreshes of charging current commands are required because the charger includes a command timeout mechanism.
-
-The EMS refreshes charging commands approximately every 30 seconds.
-
----
-
-# Key Lessons Learned
-
-### Negative injection pricing changes the optimization target
-
-The objective becomes:
-
-```text
-Minimize exports
-```
-
-not:
-
-```text
-Minimize solar production
-```
-
-These are fundamentally different strategies.
-
----
-
-### Battery SoC alone is not enough
-
-A battery at 99% SoC may already restrict charging due to internal management and balancing.
-
----
-
-### Potential solar production cannot be directly measured
-
-Additional irradiance sensors or production probes are required if precise solar potential estimation is desired.
-
----
-
-### Verification is more important than command transmission
-
-A successful Modbus write does not necessarily mean a device accepted or applied the requested value.
-
-Verification registers provide much greater reliability.
-
----
-
-# Current Result
-
-The resulting EMS provides:
-
-* Dynamic price optimization
-* Automated battery charging and discharging
-* Solar production management
-* Solar-aware EV charging
-* Timed EV charging
-* Modbus diagnostics
-* Communication health monitoring
-* Command verification
-* Full dashboard control
-
-The entire system is implemented in Node-RED using Modbus TCP and runs fully autonomously while remaining transparent and user-configurable.
-
+# EMS system for SMA and Alfen
+
+Home energy management system (EMS) built in Node-RED. It controls an SMA home battery, an SMA PV inverter, an Alfen EV charger and a Mitsubishi Ecodan heat pump on a dynamic (quarter-hour) electricity contract, while keeping the capacity-tariff peak under a fixed cap.
+
+**State:** EMS v4.10.6, Dashboard 2.0 only (v5.0.0), December 2026. See [docs/changelog.md](docs/changelog.md).
+
+## Hardware
+
+| Part | Device | Link |
+|---|---|---|
+| PV | SMA Sunny Tripower 10 kW (3-phase) | Modbus TCP |
+| Grid meter | SMA Sunny Home Manager 2.0 | Speedwire multicast (UDP 9522) |
+| Battery | SMA Sunny Boy Storage SBS 5.0 + 16 kWh HV battery, on L1 | Modbus TCP (40151 = 802 external / 803 auto, 40149 = setpoint W) |
+| EV charger | Alfen, 4.2–11 kW, 3-phase | Modbus TCP |
+| Heat pump | Mitsubishi Ecodan Zubadan 23 kW + FTC6 hydrobox, 300 L boiler | ESP32 (Olimex ESP32-POE-ISO) on CN105, UDP bridge — [firmware/ecodan.yaml](firmware/ecodan.yaml) |
+| Controller | Raspberry Pi 3B, Node-RED 4.0.9, Node.js 22 | |
+
+## What it does
+
+The Engine runs every 5 s. In short (full rules with the reason behind each one: [docs/decision-tree.md](docs/decision-tree.md)):
+
+1. **Hard rules first** — L1 current < 33 A, never inject at a negative injection price, the home battery never charges the EV, hot water is never missed, the quarter-hour peak stays under the cap (8 kW).
+2. **Battery (SMART mode)** — a dynamic-programming optimiser plans charge / discharge / hold per quarter over all known prices, the learned home load (incl. the planned heat-pump energy) and the PV forecast. Grid charging only when a later discharge earns the configured net margin.
+3. **Peak guard** — keeps every quarter under the cap: battery shaves, space heating pauses, the EV is throttled or paused, a hot-water run pauses for the rest of a quarter; the battery keeps a reserve for the next planned hot-water run.
+4. **EV** — modes manual, PV surplus, SMART (ready at a time, cheapest quarters) and price threshold, always under the peak cap.
+5. **PV** — curtailed only at negative injection prices.
+6. **Heat pump** — own planner: hot water in the cheapest quarters (price × COP), heating day plan on price × COP × heat demand within a comfort band, fireplace and peak-guard blocks.
+7. **Safety** — Modbus write handshake (803 → 0 W → 802 → 0 W), no direction change without a confirmed neutral, write faults latch to SMA AUTO with automatic recovery after transport glitches; stale measurements fall back to SMA AUTO.
+
+## Repository layout
+
+| Path | Content |
+|---|---|
+| `flows/ems_flows.json` | Node-RED export of the tabs *SMA EMS v3 - Modbus only* and *Warmtepomp* (plus the config nodes they use). Home-automation tabs are not included. |
+| `src/ems/` | Every function node of the EMS tab as a `.js` file (main ones: `ems_decision_engine_unified_battery_modes_v3.js`, `smart_unified_battery_optimiser_v3_3_shadow.js`, `battery_40149_s32_value_only_new.js`, `battery_40151_u32_value_only.js`, `battery_modbus_watchdog.js`, `smart_ev_planner_v2.js`, `log_ems_financials.js`, `ems_incident_logger_v1.js`). |
+| `src/heatpump/` | Heat-pump planner, Ecodan receiver/writer. |
+| `dashboard/` | Dashboard 2.0 `ui-template` cards (Vue). |
+| `firmware/ecodan.yaml` | ESPHome config of the Ecodan UDP bridge (uses `!secret`). |
+| `docs/` | Decision tree and changelog. |
+| `archive/v1/` | First published version (WINTER/SUMMER modes, old dashboard). |
+
+The `.js` / `.vue` files are copies for reading and diffing; `flows/ems_flows.json` is the source of truth.
+
+## Using the flows
+
+- Needs `node-red-contrib-modbus`, `node-red-contrib-buffer-parser`, `@flowfuse/node-red-dashboard`.
+- `settings.js` needs a second context store: `contextStorage: { default: { module: 'memory' }, file: { module: 'localfilesystem' } }`.
+- Secrets (passwords, tokens) are not in the flows: they live in `~/.node-red/ems_geheim.json` and Node-RED's credential file.
+- IP addresses are replaced by placeholders; fill in your own before importing:
+
+  | Placeholder | Device |
+  |---|---|
+  | `<NODE_RED_IP>` | the Node-RED machine (also the interface of the Home Manager multicast receiver) |
+  | `<SMA_SBS_IP>` | SMA Sunny Boy Storage (battery) |
+  | `<SMA_TRIPOWER_IP>` | SMA Sunny Tripower (PV) |
+  | `<ALFEN_IP>` | Alfen charger |
+  | `<ECODAN_ESP_IP>` | ESP32 Ecodan bridge |
+  | `<SENSOR_PI_IP>` | Raspberry Pi with the office temperature sensor |
+  | `<GATEWAY_IP>` | LAN gateway (firmware only) |
+
+- Modbus unit ids and register maps are specific to this installation.
+- Dashboard texts are in Dutch; code comments are in English.
+
+## Disclaimer
+
+Personal project, shared as is. It writes to a battery inverter, an EV charger and a heat pump: check every register, limit and safety rule against your own installation before using any of it.
