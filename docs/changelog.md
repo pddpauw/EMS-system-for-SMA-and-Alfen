@@ -2,6 +2,10 @@
 
 Short history of the EMS. Dates are 2026.
 
+## v4.10.7 — 6 Dec
+- Home Manager multicast: length filter now before the 1-per-5 s rate limiter. Before, a non-telemetry Speedwire packet could win a 5 s window and be dropped by the filter afterwards; three in a row = 15 s without grid data and a 30–40 s fallback to SMA AUTO (GRID_L1_STALE, 1–15× per day).
+- Battery status card: power reading flagged "not live" from 40 s instead of 15 s (it is polled every 15 s; the Engine uses 45 s).
+
 ## v5.0.0 — 5 Dec
 - Old dashboard (node-red-dashboard 1, `/ui`) removed; everything runs on Dashboard 2.0 (`/dashboard`).
 - 57 old input widgets that also forwarded messages to the logic replaced by function nodes with the same id and wires that forward exactly the same (checked against the original widget code).

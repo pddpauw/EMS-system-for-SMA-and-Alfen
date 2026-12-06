@@ -14,7 +14,7 @@ const n = (v) => { v = Number(v); return Number.isFinite(v) ? v : null; };
 const ageSec = (ts) => { ts = n(ts); return ts && ts > 0 ? Math.max(0, (now - ts) / 1000) : null; };
 const kw = (w) => (Math.abs(w) / 1000).toFixed(1).replace('.', ',') + ' kW';
 
-const BATT_STALE_SEC = 15;      // measured battery power older than this = not live
+const BATT_STALE_SEC = 40;      // v4.10.7: power is polled every 15 s and a read may wait up to 25 s behind a write (Engine uses 45 s); 15 s flagged every late read
 const ENGINE_STALE_SEC = 20;    // Engine runs every 5 s
 const SETTLE_SEC = 30;          // time the SMA may take to follow a new command
 const IDLE_W = 150;             // |P| below this counts as "0 W / stand-by"
